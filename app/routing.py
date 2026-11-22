@@ -342,25 +342,92 @@ def _decide_rect(
 MAX_CELLS = 100_000  # safety bound against pathologically fragmented inputs
 
 
+Cell = tuple[ipaddress.IPv4Network, ipaddress.IPv4Network, _Const, _Const]
+RectKey = tuple[int, int, int, int]
+
+
+class DecisionCache:
+    """Per-snapshot memo of rectangle decisions, shared by a whole batch.
+
+    A rectangle is the pair (source subnet, destination subnet).  The routing
+    decision depends only on that pair and on the snapshot, so storing it lets
+    overlapping ranges (for example office and monitoring networks) reuse the
+    result: each snapshot takes at most one routing decision for an identical
+    pair anywhere in the batch.  The memoized values are immutable, so reusing
+    them cannot affect counts, split geometry or the reported basis.
+
+    Keys are plain integers (network address + prefix length for each side) so
+    the memo stays compact.  ``MAX_CACHED_DECISIONS`` bounds memory; it exceeds
+    the worst case of an accepted batch (8 ranges, each with at most MAX_CELLS
+    leaves plus their split ancestors), so entries are not evicted in practice
+    and each side really does take at most one decision per identical rectangle.
+    """
+
+    __slots__ = ("before", "after")
+
+    MAX_CACHED_DECISIONS = 1_000_000
+
+    def __init__(self) -> None:
+        self.before: dict[RectKey, Union[_Const, _Split]] = {}
+        self.after: dict[RectKey, Union[_Const, _Split]] = {}
+
+    def decide(
+        self,
+        side: str,
+        src: ipaddress.IPv4Network,
+        dst: ipaddress.IPv4Network,
+        snapshot: "Snapshot",
+    ) -> Union[_Const, _Split]:
+        memo = self.before if side == "before" else self.after
+        key = (int(src.network_address), src.prefixlen,
+               int(dst.network_address), dst.prefixlen)
+        try:
+            return memo[key]
+        except KeyError:
+            value = _decide_rect(src, dst, *snapshot)
+            if len(memo) < self.MAX_CACHED_DECISIONS:
+                memo[key] = value
+            return value
+
+
 def _enumerate_cells(
     src_net: ipaddress.IPv4Network,
     dst_net: ipaddress.IPv4Network,
-    before: tuple[list[Rule], dict[TableKey, list[Route]]],
-    after: tuple[list[Rule], dict[TableKey, list[Route]]],
-) -> list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Network, _Const, _Const]]:
-    """Partition src_net x dst_net into rectangles where both snapshots are constant."""
-    rules_b, tables_b = before
-    rules_a, tables_a = after
-    cells: list[tuple[ipaddress.IPv4Network, ipaddress.IPv4Network, _Const, _Const]] = []
+    before: "Snapshot",
+    after: "Snapshot",
+    max_cells: Optional[int] = None,
+    cache: Optional[DecisionCache] = None,
+) -> list[Cell]:
+    """Partition src_net x dst_net into rectangles where both snapshots are constant.
+
+    Raises :class:`UnsupportedInput` as soon as more than ``max_cells`` cells
+    are produced, so a batch can catch the failure for one wide range and keep
+    the complete reports of the narrower ranges.  When ``cache`` is supplied,
+    per-snapshot decisions for identical (source subnet, destination subnet)
+    pairs are computed once and reused across ranges.
+    """
+    if max_cells is None:
+        max_cells = MAX_CELLS
+    cells: list[Cell] = []
+
+    def decide(
+        side: str,
+        s: ipaddress.IPv4Network,
+        d: ipaddress.IPv4Network,
+        snapshot: "Snapshot",
+    ) -> Union[_Const, _Split]:
+        if cache is None:
+            return _decide_rect(s, d, *snapshot)
+        return cache.decide(side, s, d, snapshot)
 
     def rec(s: ipaddress.IPv4Network, d: ipaddress.IPv4Network) -> None:
-        if len(cells) >= MAX_CELLS:
+        if len(cells) >= max_cells:
             raise UnsupportedInput(
-                f"address space is fragmented into more than {MAX_CELLS} decision "
+                f"address space is fragmented into more than {max_cells} decision "
                 "cells; narrow the CIDRs or simplify the policy"
             )
-        db = _decide_rect(s, d, rules_b, tables_b)
-        da = _decide_rect(s, d, rules_a, tables_a)
+        db = decide("before", s, d, before)
+        da = decide("after", s, d, after)
         if isinstance(db, _Const) and isinstance(da, _Const):
             cells.append((s, d, db, da))
             return
@@ -385,31 +452,12 @@ def _addr_count(net: ipaddress.IPv4Network) -> int:
     return 1 << (32 - net.prefixlen)
 
 
-# ---------------------------------------------------------------------------
-# public entry point
-# ---------------------------------------------------------------------------
-
-def run_precheck(
-    source_cidr: Any,
-    destination_cidr: Any,
-    before_rules: Any,
-    before_routes: Any,
-    after_rules: Any,
-    after_routes: Any,
+def _group_cells(
+    src_net: ipaddress.IPv4Network,
+    dst_net: ipaddress.IPv4Network,
+    cells: list[Cell],
 ) -> dict:
-    """Compare two routing snapshots over source_cidr x destination_cidr.
-
-    Returns a dict with a summary and one group per (before, after) result
-    combination that actually occurs; only address pairs whose forwarding
-    result changes are reported.
-    """
-    src_net = parse_prefix(source_cidr, "source_cidr")
-    dst_net = parse_prefix(destination_cidr, "destination_cidr")
-    before = (parse_rules(before_rules, "before"), parse_routes(before_routes, "before"))
-    after = (parse_rules(after_rules, "after"), parse_routes(after_routes, "after"))
-
-    cells = _enumerate_cells(src_net, dst_net, before, after)
-
+    """Aggregate decision cells of one reported range into the response body."""
     total = _addr_count(src_net) * _addr_count(dst_net)
     changed = 0
     groups: dict[tuple[Result, Result], dict] = {}
@@ -459,3 +507,105 @@ def run_precheck(
             for key, group in ordered
         ],
     }
+
+
+# ---------------------------------------------------------------------------
+# public entry points
+# ---------------------------------------------------------------------------
+
+Snapshot = tuple[list[Rule], dict[TableKey, list[Route]]]
+
+
+def parse_snapshot(rules: Any, routes: Any, label: str) -> Snapshot:
+    """Validate a complete snapshot (rules + routes) under one label prefix."""
+    return (parse_rules(rules, label), parse_routes(routes, label))
+
+
+def run_precheck(
+    source_cidr: Any,
+    destination_cidr: Any,
+    before_rules: Any,
+    before_routes: Any,
+    after_rules: Any,
+    after_routes: Any,
+) -> dict:
+    """Compare two routing snapshots over source_cidr x destination_cidr.
+
+    Returns a dict with a summary and one group per (before, after) result
+    combination that actually occurs; only address pairs whose forwarding
+    result changes are reported.
+    """
+    src_net = parse_prefix(source_cidr, "source_cidr")
+    dst_net = parse_prefix(destination_cidr, "destination_cidr")
+    before = parse_snapshot(before_rules, before_routes, "before")
+    after = parse_snapshot(after_rules, after_routes, "after")
+
+    cells = _enumerate_cells(src_net, dst_net, before, after)
+    return _group_cells(src_net, dst_net, cells)
+
+
+def run_batch_precheck(
+    before_rules: Any,
+    before_routes: Any,
+    after_rules: Any,
+    after_routes: Any,
+    ranges: Any,
+) -> dict:
+    """Precheck several named source/destination ranges against one snapshot pair.
+
+    The two snapshots are parsed and validated once: if either is unsupported
+    the whole batch fails with :class:`UnsupportedInput`.  Every range is then
+    answered in submission order, either with the same report ``/precheck``
+    would return for it alone or with that range's own error (an invalid CIDR
+    or the per-range cell-splitting limit).  A range that exceeds the limit
+    does not stop the other, computable ranges from getting full reports.
+
+    A single :class:`DecisionCache` is shared by every range, so within the
+    batch each snapshot takes at most one routing decision for any identical
+    (source subnet, destination subnet) pair; later occurrences reuse it.
+    Only pure decisions are cached, so counts, splitting geometry and the
+    reported bases are identical to running each range on its own.
+    """
+    before = parse_snapshot(before_rules, before_routes, "before")
+    after = parse_snapshot(after_rules, after_routes, "after")
+    cache = DecisionCache()
+
+    results = []
+    for item in ranges:
+        source_cidr = item["source_cidr"]
+        destination_cidr = item["destination_cidr"]
+        result: dict[str, Any] = {
+            "name": item["name"],
+            "source_cidr": source_cidr,
+            "destination_cidr": destination_cidr,
+            "report": None,
+            "summary": None,
+            "groups": None,
+            "error": None,
+            "error_code": None,
+        }
+        try:
+            src_net = parse_prefix(source_cidr, "source_cidr")
+            dst_net = parse_prefix(destination_cidr, "destination_cidr")
+        except UnsupportedInput as exc:
+            result["error"] = str(exc)
+            result["error_code"] = "invalid_cidr"
+        else:
+            try:
+                # The limit is per range, exactly as for a standalone precheck.
+                cells = _enumerate_cells(
+                    src_net, dst_net, before, after, max_cells=MAX_CELLS, cache=cache
+                )
+            except UnsupportedInput as exc:
+                result["error"] = str(exc)
+                result["error_code"] = "too_many_cells"
+            else:
+                report = _group_cells(src_net, dst_net, cells)
+                # A standalone report, plus top-level mirrors for convenience.
+                result["report"] = report
+                result["summary"] = report["summary"]
+                result["groups"] = report["groups"]
+        results.append(result)
+    # ``ranges`` mirrors ``results`` for callers that key off the submitted
+    # field name; both are in submission order.
+    return {"results": results, "ranges": results}
